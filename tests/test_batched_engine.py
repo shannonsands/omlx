@@ -13,10 +13,11 @@ Tests cover:
 Note: mlx_lm.load() is mocked to avoid loading real models.
 """
 
-from abc import ABC
+import json
+import sys
 from types import SimpleNamespace
 from typing import Any, Dict, List, Optional
-from unittest.mock import MagicMock, patch, AsyncMock
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -46,6 +47,18 @@ class FakeStreamingCore:
 
     async def abort_request(self, request_id):
         self.aborted_request_id = request_id
+
+
+def _write_static_adapter(tmp_path):
+    adapter = tmp_path / "adapter"
+    adapter.mkdir()
+    (adapter / "adapter_config.json").write_text(json.dumps({
+        "fine_tune_type": "lora",
+        "num_layers": 1,
+        "lora_parameters": {"rank": 4, "scale": 8, "dropout": 0.0},
+    }))
+    (adapter / "adapters.safetensors").write_bytes(b"weights")
+    return adapter
 
 
 class TestGenerationOutput:
@@ -293,6 +306,85 @@ class TestBatchedEngineInitialization:
         engine = BatchedEngine(model_name="test-model")
 
         assert engine.model_type is None
+
+
+class TestBatchedEngineStart:
+    """Tests for BatchedEngine.start()."""
+
+    @pytest.mark.asyncio
+    async def test_start_applies_static_adapter_and_cache_identity(
+        self, tmp_path, monkeypatch
+    ):
+        """Static adapters are loaded through MLX-LM and isolated in cache keys."""
+        from omlx.engine.batched import BatchedEngine
+        from omlx.model_settings import ModelSettings
+
+        adapter = _write_static_adapter(tmp_path)
+        calls = {}
+
+        mlx_lm = type(sys)("mlx_lm")
+        mlx_lm.__path__ = []
+        tuner = type(sys)("mlx_lm.tuner")
+        tuner.__path__ = []
+        utils = type(sys)("mlx_lm.tuner.utils")
+
+        def fake_load(model_name, tokenizer_config=None):
+            calls["model_name"] = model_name
+            calls["tokenizer_config"] = tokenizer_config
+            return "MODEL", "TOKENIZER"
+
+        def fake_load_adapters(model, adapter_path):
+            calls["adapter_model"] = model
+            calls["adapter_path"] = adapter_path
+            return "ADAPTED_MODEL"
+
+        mlx_lm.load = fake_load
+        utils.load_adapters = fake_load_adapters
+        monkeypatch.setitem(sys.modules, "mlx_lm", mlx_lm)
+        monkeypatch.setitem(sys.modules, "mlx_lm.tuner", tuner)
+        monkeypatch.setitem(sys.modules, "mlx_lm.tuner.utils", utils)
+
+        monkeypatch.setattr(
+            "omlx.engine.batched.get_tokenizer_config",
+            lambda *args, **kwargs: {},
+        )
+        monkeypatch.setattr(
+            "omlx.utils.model_loading.maybe_apply_pre_load_patches",
+            lambda *args, **kwargs: None,
+        )
+
+        class FakeScheduler:
+            def __init__(self):
+                self.started = False
+
+            async def start(self):
+                self.started = True
+
+        class FakeAsyncEngineCore:
+            def __init__(self, model, tokenizer, config):
+                calls["core_model"] = model
+                calls["core_tokenizer"] = tokenizer
+                calls["engine_config"] = config
+                self.engine = FakeScheduler()
+
+        monkeypatch.setattr("omlx.engine_core.AsyncEngineCore", FakeAsyncEngineCore)
+
+        engine = BatchedEngine(
+            model_name=str(tmp_path / "base-model"),
+            model_settings=ModelSettings(adapter_path=str(adapter)),
+        )
+
+        await engine.start()
+
+        assert engine._loaded is True
+        assert calls["adapter_model"] == "MODEL"
+        assert calls["adapter_path"] == str(adapter.resolve())
+        assert calls["core_model"] == "ADAPTED_MODEL"
+        scheduler_config = calls["engine_config"].scheduler_config
+        assert scheduler_config.model_name == str(tmp_path / "base-model")
+        assert scheduler_config.cache_model_name.startswith(
+            f"{tmp_path / 'base-model'}::static_adapter::adapter:"
+        )
 
 
 class TestBatchedEngineStreamingCleanup:

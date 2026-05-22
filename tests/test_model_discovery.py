@@ -2,7 +2,6 @@
 """Tests for model discovery functionality."""
 
 import json
-import tempfile
 from pathlib import Path
 
 import pytest
@@ -653,6 +652,22 @@ class TestFormatSize:
 class TestAdapterDetection:
     """Tests for LoRA/PEFT adapter detection."""
 
+    def _write_adapter(self, adapter_dir: Path):
+        adapter_dir.mkdir()
+        (adapter_dir / "adapter_config.json").write_text(
+            json.dumps({
+                "fine_tune_type": "lora",
+                "num_layers": 2,
+                "lora_parameters": {
+                    "rank": 8,
+                    "scale": 16,
+                    "dropout": 0.0,
+                },
+                "base_model_name_or_path": "org/base-model",
+            })
+        )
+        (adapter_dir / "adapters.safetensors").write_bytes(b"0" * 100)
+
     def test_adapter_dir_detected(self, tmp_path):
         """Directory with adapter_config.json is detected as adapter."""
         (tmp_path / "adapter_config.json").write_text("{}")
@@ -664,27 +679,27 @@ class TestAdapterDetection:
         (tmp_path / "model.safetensors").write_bytes(b"0" * 1000)
         assert _is_adapter_dir(tmp_path) is False
 
-    def test_discover_skips_lora_adapter(self, tmp_path):
-        """discover_models should skip LoRA adapter directories."""
+    def test_discover_registers_lora_adapter(self, tmp_path):
+        """discover_models should register LoRA adapter directories."""
         # Normal model
         model_dir = tmp_path / "llama-3b"
         model_dir.mkdir()
         (model_dir / "config.json").write_text(json.dumps({"model_type": "llama"}))
         (model_dir / "model.safetensors").write_bytes(b"0" * 1000)
 
-        # LoRA adapter (has both config.json and adapter_config.json)
         adapter_dir = tmp_path / "my-lora"
-        adapter_dir.mkdir()
-        (adapter_dir / "config.json").write_text(json.dumps({"model_type": "qwen2"}))
-        (adapter_dir / "adapter_config.json").write_text("{}")
-        (adapter_dir / "adapters.safetensors").write_bytes(b"0" * 100)
+        self._write_adapter(adapter_dir)
 
         models = discover_models(tmp_path)
         assert "llama-3b" in models
-        assert "my-lora" not in models
+        assert models["my-lora"].model_type == "adapter"
+        assert models["my-lora"].engine_type == "adapter"
+        assert models["my-lora"].adapter_format == "mlx_lm"
+        assert models["my-lora"].adapter_fine_tune_type == "lora"
+        assert models["my-lora"].adapter_base_model == "org/base-model"
 
-    def test_discover_skips_nested_lora_adapter(self, tmp_path):
-        """discover_models should skip LoRA adapters in org folders."""
+    def test_discover_registers_nested_lora_adapter(self, tmp_path):
+        """discover_models should register LoRA adapters in org folders."""
         org_dir = tmp_path / "my-org"
         org_dir.mkdir()
 
@@ -694,15 +709,12 @@ class TestAdapterDetection:
         (model_dir / "config.json").write_text(json.dumps({"model_type": "llama"}))
         (model_dir / "model.safetensors").write_bytes(b"0" * 1000)
 
-        # LoRA adapter under org
         adapter_dir = org_dir / "my-lora"
-        adapter_dir.mkdir()
-        (adapter_dir / "config.json").write_text(json.dumps({"model_type": "qwen2"}))
-        (adapter_dir / "adapter_config.json").write_text("{}")
+        self._write_adapter(adapter_dir)
 
         models = discover_models(tmp_path)
         assert "llama-3b" in models
-        assert "my-lora" not in models
+        assert models["my-lora"].model_type == "adapter"
 
 
 class TestDiscoveredModel:

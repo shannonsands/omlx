@@ -5,8 +5,6 @@ import json
 import tempfile
 from pathlib import Path
 
-import pytest
-
 from omlx.model_settings import ModelSettings, ModelSettingsManager
 
 
@@ -27,6 +25,7 @@ class TestModelSettings:
         assert settings.is_default is False
         # Issue #926: opt-in per model. Default off.
         assert settings.trust_remote_code is False
+        assert settings.adapter_path is None
 
     def test_trust_remote_code_roundtrip(self):
         """Test trust_remote_code field survives to_dict -> from_dict roundtrip."""
@@ -40,6 +39,20 @@ class TestModelSettings:
         """Security flag must never propagate via profiles or templates."""
         from omlx.model_profiles import EXCLUDED_FROM_PROFILES
         assert "trust_remote_code" in EXCLUDED_FROM_PROFILES
+
+    def test_adapter_path_roundtrip(self):
+        """Test adapter_path field survives to_dict -> from_dict roundtrip."""
+        original = ModelSettings(adapter_path="/tmp/adapter")
+        d = original.to_dict()
+        assert d["adapter_path"] == "/tmp/adapter"
+        restored = ModelSettings.from_dict(d)
+        assert restored.adapter_path == "/tmp/adapter"
+
+    def test_adapter_path_excluded_from_profiles(self):
+        """Adapter paths are model-local and must not propagate via profiles."""
+        from omlx.model_profiles import EXCLUDED_FROM_PROFILES
+
+        assert "adapter_path" in EXCLUDED_FROM_PROFILES
 
     def test_max_context_window(self):
         """Test max_context_window field."""

@@ -9,15 +9,15 @@ import copy
 import json
 import logging
 import threading
-from dataclasses import dataclass, field, fields
+from dataclasses import dataclass, fields
 from pathlib import Path
 from typing import Any, Dict, Optional
 
 from .model_profiles import (
     filter_profile_fields,
     filter_universal_fields,
-    validate_profile_name,
     utcnow,
+    validate_profile_name,
 )
 
 logger = logging.getLogger(__name__)
@@ -46,8 +46,10 @@ class ModelSettings:
         chat_template_kwargs: Extra chat template keyword arguments.
         forced_ct_kwargs: Keys in chat_template_kwargs that cannot be overridden.
         ttl_seconds: Auto-unload after idle seconds (None = no TTL).
-        model_type_override: "llm", "vlm", "embedding", "reranker", or None (auto-detect).
+        model_type_override: "llm", "vlm", "embedding", "reranker", "adapter",
+            or None (auto-detect).
         model_alias: API-visible alternative to the directory name.
+        adapter_path: Local MLX-LM LoRA/DoRA adapter directory to merge at load time.
         index_cache_freq: IndexCache: every Nth layer keeps indexer (DSA models only).
         enable_thinking: Explicit toggle for thinking/reasoning mode (None = auto).
         thinking_budget_enabled: Whether a thinking token budget is active.
@@ -102,8 +104,9 @@ class ModelSettings:
     chat_template_kwargs: Optional[Dict[str, Any]] = None
     forced_ct_kwargs: Optional[list[str]] = None  # Keys that cannot be overridden by API requests
     ttl_seconds: Optional[int] = None  # Auto-unload after idle seconds (None = no TTL)
-    model_type_override: Optional[str] = None  # "llm", "vlm", "embedding", "reranker", or None (auto-detect)
+    model_type_override: Optional[str] = None  # "llm", "vlm", "embedding", "reranker", "adapter", or None
     model_alias: Optional[str] = None  # API-visible name (alternative to directory name)
+    adapter_path: Optional[str] = None  # Static MLX-LM LoRA/DoRA adapter directory
     index_cache_freq: Optional[int] = None  # IndexCache: every Nth layer keeps indexer (DSA models only)
     enable_thinking: Optional[bool] = None  # Explicit toggle for thinking/reasoning mode (None = auto)
     preserve_thinking: Optional[bool] = None  # Keep <think> blocks in historical turns (None = auto, True when template supports it)

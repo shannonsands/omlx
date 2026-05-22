@@ -46,7 +46,6 @@ from ..utils.image import (
     compute_per_image_hashes,
     extract_images_from_messages,
 )
-from ..utils.tokenizer import get_tokenizer_config
 from .base import BaseEngine, GenerationOutput
 
 logger = logging.getLogger(__name__)
@@ -646,7 +645,11 @@ class VLMBatchedEngine(BaseEngine):
 
         from ..engine_core import AsyncEngineCore, EngineConfig
         from ..scheduler import SchedulerConfig
-        from ..utils.model_loading import maybe_load_custom_quantization
+        from ..utils.model_loading import (
+            maybe_apply_static_adapter,
+            maybe_load_custom_quantization,
+            model_cache_name,
+        )
 
         # Apply pre-load patches (MTP runtime patch, etc.) before the model
         # is instantiated, so the patched ``__init__`` runs. ``maybe_apply``
@@ -674,11 +677,16 @@ class VLMBatchedEngine(BaseEngine):
                 )
                 if custom_loaded is not None:
                     model, processor = custom_loaded
-                    return model, processor
-
-                return vlm_load(
-                    self._model_name, trust_remote_code=self._trust_remote_code
+                else:
+                    model, processor = vlm_load(
+                        self._model_name, trust_remote_code=self._trust_remote_code
+                    )
+                model = maybe_apply_static_adapter(
+                    model,
+                    self._model_settings,
+                    is_vlm=True,
                 )
+                return model, processor
 
         loop = asyncio.get_running_loop()
         self._vlm_model, self._processor = await loop.run_in_executor(
@@ -731,6 +739,10 @@ class VLMBatchedEngine(BaseEngine):
             else SchedulerConfig()
         )
         scheduler_config.model_name = self._model_name
+        scheduler_config.cache_model_name = model_cache_name(
+            self._model_name,
+            self._model_settings,
+        )
 
         engine_config = EngineConfig(
             model_name=self._model_name,
@@ -752,7 +764,10 @@ class VLMBatchedEngine(BaseEngine):
         if self._model_settings is not None:
             tq_enabled = getattr(self._model_settings, "turboquant_kv_enabled", False)
             if tq_enabled:
-                from ..patches.turboquant_attention import apply_turboquant_attention_patch
+                from ..patches.turboquant_attention import (
+                    apply_turboquant_attention_patch,
+                )
+
                 apply_turboquant_attention_patch()
                 tq_bits = float(getattr(self._model_settings, "turboquant_kv_bits", 4))
                 self._engine.engine.scheduler._turboquant_kv_bits = tq_bits

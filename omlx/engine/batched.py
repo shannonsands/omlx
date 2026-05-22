@@ -206,8 +206,10 @@ class BatchedEngine(BaseEngine):
         from ..engine_core import AsyncEngineCore, EngineConfig
         from ..scheduler import SchedulerConfig
         from ..utils.model_loading import (
-            maybe_load_custom_quantization,
             maybe_apply_pre_load_patches,
+            maybe_apply_static_adapter,
+            maybe_load_custom_quantization,
+            model_cache_name,
         )
 
         # Build tokenizer config with model-specific fixes
@@ -235,12 +237,15 @@ class BatchedEngine(BaseEngine):
             )
             if custom_loaded is not None:
                 model, processor = custom_loaded
+                model = maybe_apply_static_adapter(model, self._model_settings)
                 return model, getattr(processor, "tokenizer", processor)
 
-            return load(
+            model, tokenizer = load(
                 self._model_name,
                 tokenizer_config=tokenizer_config,
             )
+            model = maybe_apply_static_adapter(model, self._model_settings)
+            return model, tokenizer
 
         loop = asyncio.get_running_loop()
         self._model, self._tokenizer = await loop.run_in_executor(
@@ -270,9 +275,13 @@ class BatchedEngine(BaseEngine):
             if self._scheduler_config
             else SchedulerConfig()
         )
-        scheduler_config.model_name = (
-            self._model_name
-        )  # Ensure cache isolation per model
+        # Keep model_name as the real model path for chat-template and progress
+        # paths, while letting cache_model_name include load-time modifiers.
+        scheduler_config.model_name = self._model_name
+        scheduler_config.cache_model_name = model_cache_name(
+            self._model_name,
+            self._model_settings,
+        )
         engine_config = EngineConfig(
             model_name=self._model_name,
             scheduler_config=scheduler_config,

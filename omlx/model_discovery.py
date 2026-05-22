@@ -23,8 +23,8 @@ from typing import Literal
 
 logger = logging.getLogger(__name__)
 
-ModelType = Literal["llm", "vlm", "embedding", "reranker", "audio_stt", "audio_tts", "audio_sts"]
-EngineType = Literal["batched", "vlm", "embedding", "reranker", "audio_stt", "audio_tts", "audio_sts"]
+ModelType = Literal["llm", "vlm", "embedding", "reranker", "audio_stt", "audio_tts", "audio_sts", "adapter"]
+EngineType = Literal["batched", "vlm", "embedding", "reranker", "audio_stt", "audio_tts", "audio_sts", "adapter"]
 
 # Known VLM (Vision-Language Model) types from mlx-vlm
 VLM_MODEL_TYPES = {
@@ -273,6 +273,10 @@ class DiscoveredModel:
     config_model_type: str = ""  # Raw model_type from config.json (e.g., "deepseekocr_2")
     thinking_default: bool | None = None  # True if model thinks by default, False if not, None if unknown
     preserve_thinking_default: bool | None = None  # True when template supports preserve_thinking (Qwen 3.6+)
+    adapter_format: str | None = None  # Static adapter format: mlx_lm, mlx_vlm, peft
+    adapter_fine_tune_type: str | None = None  # Adapter fine-tune type: lora, dora
+    adapter_base_model: str | None = None  # Declared base_model_name_or_path
+    adapter_task_type: str | None = None  # PEFT task_type when available
 
 
 def _is_unsupported_model(model_path: Path) -> bool:
@@ -642,7 +646,7 @@ def estimate_model_size(model_path: Path) -> int:
 
 
 def _is_adapter_dir(path: Path) -> bool:
-    """Check if a directory contains a LoRA/PEFT adapter (has adapter_config.json)."""
+    """Check if a directory contains a PEFT adapter (has adapter_config.json)."""
     return (path / "adapter_config.json").exists()
 
 
@@ -735,6 +739,41 @@ def _register_model(
         logger.error(f"Failed to discover model {model_id}: {e}")
 
 
+def _register_adapter_model(
+    models: dict[str, DiscoveredModel],
+    adapter_dir: Path,
+    model_id: str,
+) -> None:
+    """Try to register a static adapter directory into the models dict."""
+    try:
+        from .utils.model_loading import validate_static_adapter
+
+        info = validate_static_adapter(adapter_dir)
+        weights_path = Path(info["weights_path"])
+        estimated_size = weights_path.stat().st_size
+
+        models[model_id] = DiscoveredModel(
+            model_id=model_id,
+            model_path=info["path"],
+            model_type="adapter",
+            engine_type="adapter",
+            estimated_size=estimated_size,
+            adapter_format=info.get("adapter_format"),
+            adapter_fine_tune_type=info.get("fine_tune_type"),
+            adapter_base_model=info.get("base_model_name_or_path"),
+            adapter_task_type=info.get("task_type"),
+        )
+
+        logger.info(
+            f"Discovered adapter: {model_id} "
+            f"(format: {info.get('adapter_format')}, "
+            f"type: {info.get('fine_tune_type')}, "
+            f"size: {format_size(estimated_size)})"
+        )
+    except Exception as e:
+        logger.error(f"Failed to discover adapter {model_id}: {e}")
+
+
 def discover_models(model_dir: Path) -> dict[str, DiscoveredModel]:
     """
     Scan model directory with two-level discovery.
@@ -778,10 +817,7 @@ def discover_models(model_dir: Path) -> dict[str, DiscoveredModel]:
             continue
 
         if _is_adapter_dir(subdir):
-            logger.info(
-                f"Skipping LoRA adapter: {subdir.name} "
-                "(oMLX does not support LoRA/PEFT adapters)"
-            )
+            _register_adapter_model(models, subdir, subdir.name)
         elif _is_model_dir(subdir):
             # Level 1: direct model folder
             _register_model(models, subdir, subdir.name)
@@ -790,7 +826,9 @@ def discover_models(model_dir: Path) -> dict[str, DiscoveredModel]:
             hf_resolved = _resolve_hf_cache_entry(subdir)
             if hf_resolved is not None:
                 snapshot_path, model_name = hf_resolved
-                if _is_model_dir(snapshot_path):
+                if _is_adapter_dir(snapshot_path):
+                    _register_adapter_model(models, snapshot_path, model_name)
+                elif _is_model_dir(snapshot_path):
                     _register_model(models, snapshot_path, model_name)
                 continue
 
@@ -800,10 +838,8 @@ def discover_models(model_dir: Path) -> dict[str, DiscoveredModel]:
                 if not child.is_dir() or child.name.startswith("."):
                     continue
                 if _is_adapter_dir(child):
-                    logger.info(
-                        f"Skipping LoRA adapter: {child.name} "
-                        "(oMLX does not support LoRA/PEFT adapters)"
-                    )
+                    has_children = True
+                    _register_adapter_model(models, child, child.name)
                 elif _is_model_dir(child):
                     has_children = True
                     _register_model(models, child, child.name)
@@ -814,11 +850,15 @@ def discover_models(model_dir: Path) -> dict[str, DiscoveredModel]:
                     f"(not a model or organization folder)"
                 )
 
-    # Fallback: if no models found and the directory itself is a model, register it.
+    # Fallback: if no models found and the directory itself is a model or
+    # adapter, register it.
     # This supports pointing directly at a single model folder, e.g.:
     #   /Models/Qwen3.5-9B-MLX-4bit/  (contains config.json and weight files)
-    if not models and _is_model_dir(model_dir):
-        _register_model(models, model_dir, model_dir.name)
+    if not models:
+        if _is_adapter_dir(model_dir):
+            _register_adapter_model(models, model_dir, model_dir.name)
+        elif _is_model_dir(model_dir):
+            _register_model(models, model_dir, model_dir.name)
 
     return models
 

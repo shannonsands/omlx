@@ -85,6 +85,15 @@
                                                 <span class="px-1.5 py-0.5 text-[10px] font-medium rounded bg-neutral-100 text-neutral-500 border border-neutral-200 truncate max-w-[120px]"
                                                       x-text="models.find(m => m.id === model.name)?.settings?.model_alias"></span>
                                             </template>
+                                            <template x-if="model.model_type === 'adapter'">
+                                                <span class="px-1.5 py-0.5 text-[10px] font-medium rounded bg-violet-50 text-violet-700 border border-violet-200">
+                                                    Adapter
+                                                </span>
+                                            </template>
+                                            <template x-if="model.adapter_info?.fine_tune_type">
+                                                <span class="text-xs text-neutral-400 flex-shrink-0"
+                                                      x-text="(model.adapter_info.fine_tune_type || 'adapter').toUpperCase()"></span>
+                                            </template>
                                             <span class="text-xs text-neutral-400 flex-shrink-0" x-text="'(' + model.size_formatted + ')'"></span>
                                             <button x-data="{ copied: false }"
                                                     @click.stop="copyToClipboard(models.find(m => m.id === model.name)?.settings?.model_alias || model.name); copied = true; setTimeout(() => copied = false, 2000)"

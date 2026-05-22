@@ -137,6 +137,7 @@ class TestProfileFieldFiltering:
             "temperature": 0.5,
             "is_pinned": True,
             "is_default": True,
+            "adapter_path": "/tmp/adapter",
             "display_name": "ignored",
             "unknown_key": "x",
         })

@@ -95,6 +95,9 @@
             modelSettings: {
                 model_alias: '',
                 model_type_override: '',
+                adapter_path: '',
+                adapter_info: null,
+                enableStaticAdapter: false,
                 max_context_window: null,
                 max_tokens: null,
                 temperature: null,
@@ -933,6 +936,7 @@
 
             async loadModel(modelId) {
                 const model = this.models.find(m => m.id === modelId);
+                if (this.isAdapterModel(model)) return;
                 if (model) model.is_loading = true;
                 try {
                     const response = await fetch(`/admin/api/models/${encodeURIComponent(modelId)}/load`, {
@@ -1537,6 +1541,9 @@
                 this.modelSettings = {
                     model_alias: settings.model_alias || '',
                     model_type_override: settings.model_type_override || '',
+                    adapter_path: settings.adapter_path || '',
+                    adapter_info: model.adapter_info || null,
+                    enableStaticAdapter: !!settings.adapter_path,
                     max_context_window: settings.max_context_window || null,
                     max_tokens: settings.max_tokens || null,
                     temperature: isOcr ? 0.0 : (settings.temperature ?? null),
@@ -1621,9 +1628,13 @@
                                     if (entry.force) forcedCtKwargs.push(key);
                                 }
                             }
+                            const adapterCapable = this.isAdapterCapableModel();
                             return {
                                 model_alias: this.modelSettings.model_alias?.trim() || null,
                                 model_type_override: this.modelSettings.model_type_override || null,
+                                adapter_path: adapterCapable && this.modelSettings.enableStaticAdapter
+                                    ? (this.modelSettings.adapter_path?.trim() || null)
+                                    : null,
                                 max_context_window: this.modelSettings.max_context_window || null,
                                 max_tokens: this.modelSettings.max_tokens || null,
                                 temperature: Number.isFinite(this.modelSettings.temperature) ? this.modelSettings.temperature : null,
@@ -1959,6 +1970,46 @@
 
             get llmModels() {
                 return this.models.filter(m => m.model_type === 'llm' || m.model_type === 'vlm' || !m.model_type);
+            },
+
+            get adapterModels() {
+                return this.models.filter(m => this.isAdapterModel(m));
+            },
+
+            isAdapterModel(model) {
+                return model?.model_type === 'adapter' || model?.engine_type === 'adapter';
+            },
+
+            isAdapterCapableModel(model = this.selectedModel) {
+                const type = this.modelSettings?.model_type_override || model?.model_type || 'llm';
+                return !['embedding', 'reranker', 'audio_stt', 'audio_tts', 'audio_sts', 'adapter'].includes(type);
+            },
+
+            toggleStaticAdapter() {
+                this.modelSettings.enableStaticAdapter = !this.modelSettings.enableStaticAdapter;
+                if (!this.modelSettings.enableStaticAdapter) {
+                    this.modelSettings.adapter_path = '';
+                    this.modelSettings.adapter_info = null;
+                }
+            },
+
+            adapterOptionLabel(adapter) {
+                const info = adapter.adapter_info || {};
+                const parts = [adapter.id];
+                if (info.fine_tune_type || info.adapter_format) {
+                    parts.push(`${(info.fine_tune_type || 'adapter').toUpperCase()} ${info.adapter_format || ''}`.trim());
+                }
+                if (info.base_model_name_or_path) {
+                    parts.push(`base: ${info.base_model_name_or_path}`);
+                }
+                return parts.join(' · ');
+            },
+
+            selectStaticAdapter(adapterPath) {
+                const adapter = this.adapterModels.find(m => m.model_path === adapterPath);
+                this.modelSettings.adapter_path = adapterPath || '';
+                this.modelSettings.adapter_info = adapter ? (adapter.adapter_info || null) : null;
+                if (adapterPath) this.modelSettings.enableStaticAdapter = true;
             },
 
             shellQuote(value) {

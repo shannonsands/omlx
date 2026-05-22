@@ -3,16 +3,412 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 from pathlib import Path
 from typing import Any
+
+import mlx.nn as nn
+from mlx.utils import tree_unflatten
 
 logger = logging.getLogger(__name__)
 
 _VLM_TEXT_PREFIX = "language_model."
 
 _MLX_LM_LOAD_CONFIG_PATCHED = False
+
+SUPPORTED_STATIC_ADAPTER_TYPES = frozenset({"lora", "dora"})
+SUPPORTED_STATIC_ADAPTER_FORMATS = frozenset({"mlx_lm", "mlx_vlm", "peft"})
+
+
+def normalize_adapter_path(adapter_path: Any | None) -> str | None:
+    """Normalize an optional adapter path to an absolute local path string."""
+    if adapter_path is None:
+        return None
+    if isinstance(adapter_path, Path):
+        raw = str(adapter_path)
+    elif isinstance(adapter_path, str):
+        raw = adapter_path
+    else:
+        raise TypeError(
+            f"adapter_path must be a string or Path, got {type(adapter_path).__name__}"
+        )
+    raw = raw.strip()
+    if not raw:
+        return None
+    return str(Path(raw).expanduser().resolve(strict=False))
+
+
+def _adapter_path_obj(adapter_path: Any) -> Path:
+    normalized = normalize_adapter_path(adapter_path)
+    if not normalized:
+        raise ValueError("adapter_path is empty")
+    return Path(normalized)
+
+
+def read_static_adapter_config(adapter_path: Any) -> dict[str, Any]:
+    """Read an adapter_config.json file."""
+    path = _adapter_path_obj(adapter_path)
+    config_path = path / "adapter_config.json"
+    if not config_path.exists():
+        raise FileNotFoundError(
+            f"adapter_config.json not found for adapter path: {path}"
+        )
+    try:
+        with config_path.open(encoding="utf-8") as f:
+            config = json.load(f)
+    except json.JSONDecodeError as e:
+        raise ValueError(f"Invalid adapter_config.json at {config_path}: {e}") from e
+    if not isinstance(config, dict):
+        raise ValueError(f"adapter_config.json at {config_path} must contain an object")
+    return config
+
+
+def _adapter_base_model(config: dict[str, Any]) -> str | None:
+    base_model = config.get("base_model_name_or_path")
+    if base_model is not None:
+        return str(base_model).strip() or None
+    return None
+
+
+def _adapter_task_type(config: dict[str, Any]) -> str | None:
+    task_type = config.get("task_type")
+    if task_type is not None:
+        return str(task_type).strip() or None
+    return None
+
+
+def _weights_path(path: Path, filename: str) -> Path:
+    weights = path / filename
+    if not weights.exists():
+        raise FileNotFoundError(f"Adapter weights not found: {weights}")
+    return weights
+
+
+def validate_static_adapter(adapter_path: Any) -> dict[str, Any]:
+    """Validate a static LoRA/DoRA adapter directory.
+
+    Supported formats:
+    - MLX-LM LoRA/DoRA: ``adapter_config.json`` + ``adapters.safetensors``
+      with ``lora_parameters`` and optional ``fine_tune_type``.
+    - MLX-VLM LoRA: ``adapter_config.json`` + ``adapters.safetensors`` with
+      ``rank``/``alpha``/``dropout``.
+    - PEFT LoRA: ``adapter_config.json`` + ``adapter_model.safetensors`` with
+      ``peft_type=LORA``.
+    """
+    path = _adapter_path_obj(adapter_path)
+    if not path.exists():
+        raise FileNotFoundError(f"Adapter path does not exist: {path}")
+    if not path.is_dir():
+        raise ValueError(f"Adapter path must be a directory: {path}")
+
+    config = read_static_adapter_config(path)
+    base_model = _adapter_base_model(config)
+    task_type = _adapter_task_type(config)
+
+    info: dict[str, Any] = {
+        "path": str(path),
+        "base_model_name_or_path": base_model,
+        "task_type": task_type,
+        "config": config,
+    }
+
+    if (
+        config.get("peft_type") is not None
+        or (path / "adapter_model.safetensors").exists()
+    ):
+        peft_type = str(config.get("peft_type", "")).lower()
+        if peft_type != "lora":
+            raise ValueError(
+                f"Unsupported PEFT adapter peft_type={peft_type!r}; "
+                "supported value is: LORA"
+            )
+        if not isinstance(config.get("r"), int):
+            raise ValueError("PEFT adapter_config.json must include integer r")
+        if not isinstance(config.get("lora_alpha"), (int, float)):
+            raise ValueError("PEFT adapter_config.json must include numeric lora_alpha")
+        if bool(config.get("use_dora", False)):
+            raise ValueError(
+                "PEFT DoRA adapters are not supported yet; MLX-LM DoRA adapters "
+                "with adapters.safetensors are supported."
+            )
+        weights_path = _weights_path(path, "adapter_model.safetensors")
+        info.update({
+            "adapter_format": "peft",
+            "fine_tune_type": "lora",
+            "weights_filename": "adapter_model.safetensors",
+            "weights_path": str(weights_path),
+        })
+        return info
+
+    # MLX-VLM's LoRA trainer writes a compact config with rank/alpha/dropout.
+    if "rank" in config and "lora_parameters" not in config:
+        if not isinstance(config.get("rank"), int):
+            raise ValueError("MLX-VLM adapter_config.json must include integer rank")
+        if not isinstance(config.get("alpha"), (int, float)):
+            raise ValueError("MLX-VLM adapter_config.json must include numeric alpha")
+        if not isinstance(config.get("dropout", 0.0), (int, float)):
+            raise ValueError("MLX-VLM adapter_config.json must include numeric dropout")
+        weights_path = _weights_path(path, "adapters.safetensors")
+        info.update({
+            "adapter_format": "mlx_vlm",
+            "fine_tune_type": "lora",
+            "weights_filename": "adapters.safetensors",
+            "weights_path": str(weights_path),
+        })
+        return info
+
+    adapter_type = str(config.get("fine_tune_type", "lora")).lower()
+    if adapter_type not in SUPPORTED_STATIC_ADAPTER_TYPES:
+        supported = ", ".join(sorted(SUPPORTED_STATIC_ADAPTER_TYPES))
+        raise ValueError(
+            f"Unsupported adapter fine_tune_type={adapter_type!r}; "
+            f"supported values are: {supported}"
+        )
+    if not isinstance(config.get("num_layers"), int):
+        raise ValueError("adapter_config.json must include integer num_layers")
+    if not isinstance(config.get("lora_parameters"), dict):
+        raise ValueError("adapter_config.json must include lora_parameters object")
+
+    weights_path = _weights_path(path, "adapters.safetensors")
+    info.update({
+        "adapter_format": "mlx_lm",
+        "fine_tune_type": adapter_type,
+        "weights_filename": "adapters.safetensors",
+        "weights_path": str(weights_path),
+    })
+    return info
+
+
+def resolve_static_adapter_base_model(
+    base_model_name_or_path: str | None,
+    candidates: list[dict[str, Any]],
+) -> str | None:
+    """Resolve an adapter base-model hint to a discovered local model id."""
+    if not base_model_name_or_path:
+        return None
+
+    raw = base_model_name_or_path.strip()
+    if not raw:
+        return None
+
+    ref = raw.rstrip("/").lower()
+    ref_tail = ref.rsplit("/", 1)[-1] if "/" in ref else ref
+    ref_path = None
+    candidate_ref_path = Path(raw).expanduser()
+    if candidate_ref_path.is_absolute() or candidate_ref_path.exists():
+        ref_path = str(candidate_ref_path.resolve(strict=False)).lower()
+
+    for candidate in candidates:
+        model_id = str(candidate.get("id") or candidate.get("model_id") or "").strip()
+        model_path = str(candidate.get("model_path") or "").strip()
+        names = {model_id.lower()}
+        if model_path:
+            names.add(Path(model_path).name.lower())
+        if ref in names or ref_tail in names:
+            return model_id or None
+        if ref_path and model_path:
+            candidate_path = str(Path(model_path).expanduser().resolve(strict=False))
+            if ref_path == candidate_path.lower():
+                return model_id or None
+
+    return None
+
+
+def _resolve_peft_module_name(
+    peft_module_name: str,
+    module_names: set[str],
+) -> str | None:
+    candidates: list[str] = []
+
+    def add(candidate: str) -> None:
+        candidate = candidate.strip(".")
+        if candidate and candidate not in candidates:
+            candidates.append(candidate)
+
+    add(peft_module_name)
+    candidate = peft_module_name
+    changed = True
+    while changed:
+        changed = False
+        for prefix in ("base_model.model.", "model."):
+            if candidate.startswith(prefix):
+                candidate = candidate[len(prefix):]
+                add(candidate)
+                changed = True
+
+    for anchor in ("language_model.", "model.layers.", "layers."):
+        if anchor in peft_module_name:
+            add(peft_module_name[peft_module_name.index(anchor):])
+    if "language_model." in peft_module_name:
+        tail = peft_module_name.split("language_model.", 1)[1]
+        add(tail)
+
+    for candidate in candidates:
+        if candidate in module_names:
+            return candidate
+
+    suffix_matches = {
+        name
+        for name in module_names
+        for candidate in candidates
+        if name.endswith(f".{candidate}") or candidate.endswith(f".{name}")
+    }
+    if len(suffix_matches) == 1:
+        return suffix_matches[0]
+    return None
+
+
+def _peft_lora_pairs(weights: dict[str, Any]) -> dict[str, tuple[str, str]]:
+    pairs: dict[str, tuple[str, str]] = {}
+    for key in weights:
+        if not key.endswith(".lora_A.weight"):
+            continue
+        module_name = key[: -len(".lora_A.weight")]
+        b_key = f"{module_name}.lora_B.weight"
+        if b_key in weights:
+            pairs[module_name] = (key, b_key)
+    return pairs
+
+
+def _apply_peft_static_adapter(model: Any, info: dict[str, Any]) -> Any:
+    """Apply a PEFT LoRA adapter by translating A/B tensor names to MLX LoRA."""
+    if info["fine_tune_type"] == "dora":
+        raise ValueError(
+            "PEFT DoRA adapters are not supported yet; MLX-LM DoRA adapters "
+            "with adapters.safetensors are supported."
+        )
+
+    import mlx.core as mx
+    from mlx_lm.tuner.lora import LoRALinear
+
+    config = info["config"]
+    rank = int(config["r"])
+    alpha = float(config["lora_alpha"])
+    dropout = float(config.get("lora_dropout", 0.0) or 0.0)
+    scale = alpha / rank
+    weights = mx.load(info["weights_path"])
+    peft_pairs = _peft_lora_pairs(weights)
+    if not peft_pairs:
+        raise ValueError(
+            f"No PEFT LoRA tensors found in adapter weights: {info['weights_path']}"
+        )
+
+    module_map = {
+        name: module
+        for name, module in model.named_modules()
+        if isinstance(module, (nn.Linear, nn.QuantizedLinear))
+    }
+    module_names = set(module_map)
+    replacements = []
+    translated_weights = []
+
+    for peft_name, (a_key, b_key) in peft_pairs.items():
+        module_name = _resolve_peft_module_name(peft_name, module_names)
+        if module_name is None:
+            continue
+        module = module_map[module_name]
+        replacements.append((
+            module_name,
+            LoRALinear.from_base(
+                module,
+                r=rank,
+                dropout=dropout,
+                scale=scale,
+            ),
+        ))
+        translated_weights.extend([
+            (f"{module_name}.lora_a", weights[a_key].T),
+            (f"{module_name}.lora_b", weights[b_key].T),
+        ])
+
+    if not replacements:
+        raise ValueError(
+            "PEFT adapter did not match any linear layers in the loaded model."
+        )
+
+    model.update_modules(tree_unflatten(replacements))
+    model.load_weights(translated_weights, strict=False)
+    return model
+
+
+def apply_static_adapter(
+    model: Any,
+    adapter_path: Any,
+    *,
+    is_vlm: bool = False,
+) -> Any:
+    """Apply a validated static LoRA/DoRA adapter to an already-loaded model."""
+    info = validate_static_adapter(adapter_path)
+
+    logger.info(
+        "Loading static %s %s adapter from %s",
+        info["adapter_format"],
+        info["fine_tune_type"].upper(),
+        info["path"],
+    )
+
+    if info["adapter_format"] == "peft":
+        return _apply_peft_static_adapter(model, info)
+
+    if info["adapter_format"] == "mlx_vlm":
+        if not is_vlm:
+            raise ValueError("MLX-VLM adapters require a VLM model load path")
+        from mlx_vlm.trainer.utils import apply_lora_layers
+
+        return apply_lora_layers(model, info["path"])
+
+    from mlx_lm.tuner.utils import load_adapters
+
+    if is_vlm and hasattr(model, "language_model"):
+        model.language_model = load_adapters(model.language_model, info["path"])
+        return model
+    return load_adapters(model, info["path"])
+
+
+def maybe_apply_static_adapter(
+    model: Any,
+    model_settings: Any | None = None,
+    *,
+    is_vlm: bool = False,
+) -> Any:
+    """Apply ``model_settings.adapter_path`` if configured."""
+    if model_settings is None:
+        return model
+    adapter_path = normalize_adapter_path(getattr(model_settings, "adapter_path", None))
+    if not adapter_path:
+        return model
+    return apply_static_adapter(model, adapter_path, is_vlm=is_vlm)
+
+
+def static_adapter_cache_key(adapter_path: Any) -> str:
+    """Return a stable cache key component for an adapter path and weights."""
+    path = _adapter_path_obj(adapter_path)
+    parts = [str(path)]
+    for name in (
+        "adapter_config.json",
+        "adapters.safetensors",
+        "adapter_model.safetensors",
+    ):
+        candidate = path / name
+        try:
+            stat = candidate.stat()
+        except OSError:
+            continue
+        parts.append(f"{name}:{stat.st_size}:{stat.st_mtime_ns}")
+    digest = hashlib.sha256("\0".join(parts).encode("utf-8")).hexdigest()[:16]
+    return f"adapter:{digest}"
+
+
+def model_cache_name(model_name: str, model_settings: Any | None = None) -> str:
+    """Return the cache-isolation name for a model/settings pair."""
+    if model_settings is None:
+        return model_name
+    adapter_path = normalize_adapter_path(getattr(model_settings, "adapter_path", None))
+    if not adapter_path:
+        return model_name
+    return f"{model_name}::static_adapter::{static_adapter_cache_key(adapter_path)}"
 
 
 def expand_per_layer_quant_keys(cfg: dict) -> dict:
@@ -242,7 +638,9 @@ def load_text_model(
     maybe_apply_pre_load_patches(model_name, model_settings=model_settings)
     from mlx_lm import load
 
-    return load(model_name, tokenizer_config=tokenizer_config)
+    model, tokenizer = load(model_name, tokenizer_config=tokenizer_config)
+    model = maybe_apply_static_adapter(model, model_settings)
+    return model, tokenizer
 
 
 def apply_post_load_transforms(model: Any, model_settings: Any = None) -> Any:

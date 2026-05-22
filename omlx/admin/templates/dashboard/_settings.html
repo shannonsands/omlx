@@ -990,8 +990,15 @@
                                                     <span x-text="hover ? window.t('settings.models.table.status_unload') : window.t('settings.models.table.status_loaded')"></span>
                                                 </button>
                                             </template>
+                                            <!-- Adapter state -->
+                                            <template x-if="!model.is_loading && !model.loaded && model.model_type === 'adapter'">
+                                                <span class="inline-flex items-center px-2 py-0.5 text-xs font-medium rounded-full gap-1 bg-violet-50 text-violet-700 border border-violet-200">
+                                                    <span class="w-1.5 h-1.5 rounded-full bg-violet-500"></span>
+                                                    <span>Adapter</span>
+                                                </span>
+                                            </template>
                                             <!-- Ready state -->
-                                            <template x-if="!model.is_loading && !model.loaded">
+                                            <template x-if="!model.is_loading && !model.loaded && model.model_type !== 'adapter'">
                                                 <button @click="loadModel(model.id)"
                                                         :class="hover
                                                             ? 'bg-green-100 text-green-700 border-green-200 cursor-pointer'
@@ -1005,16 +1012,21 @@
 
                                         <!-- Pin Toggle -->
                                         <div class="hidden sm:flex w-12 justify-center flex-shrink-0">
-                                            <button
-                                                @click="updateModelSetting(model.id, 'is_pinned', !model.pinned)"
-                                                :class="model.pinned ? 'bg-black' : 'bg-neutral-200'"
-                                                class="relative w-9 h-5 rounded-full transition-colors duration-300 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-black"
-                                            >
-                                                <span
-                                                    :class="model.pinned ? 'translate-x-4' : 'translate-x-0'"
-                                                    class="block w-4 h-4 bg-white rounded-full shadow-sm transform transition-transform duration-300 absolute top-0.5 left-0.5"
-                                                ></span>
-                                            </button>
+                                            <template x-if="model.model_type !== 'adapter'">
+                                                <button
+                                                    @click="updateModelSetting(model.id, 'is_pinned', !model.pinned)"
+                                                    :class="model.pinned ? 'bg-black' : 'bg-neutral-200'"
+                                                    class="relative w-9 h-5 rounded-full transition-colors duration-300 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-black"
+                                                >
+                                                    <span
+                                                        :class="model.pinned ? 'translate-x-4' : 'translate-x-0'"
+                                                        class="block w-4 h-4 bg-white rounded-full shadow-sm transform transition-transform duration-300 absolute top-0.5 left-0.5"
+                                                    ></span>
+                                                </button>
+                                            </template>
+                                            <template x-if="model.model_type === 'adapter'">
+                                                <span class="text-xs text-neutral-300">—</span>
+                                            </template>
                                         </div>
 
                                         <!-- Default Radio (only for LLM models) -->

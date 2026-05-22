@@ -555,6 +555,9 @@ class SchedulerConfig:
 
     # Model identification (for cache isolation between different models)
     model_name: str = ""  # OpenAI API model name (e.g., "mlx-community/Llama-3.2-3B")
+    # Optional cache isolation name.  Defaults to model_name, but can include
+    # load-time modifiers such as static LoRA/DoRA adapters.
+    cache_model_name: str | None = None
 
     # GC/cleanup settings (memory optimization)
     gc_cleanup_interval: int = 0  # Steps between gc.collect() calls (0=disabled)
@@ -673,6 +676,7 @@ class Scheduler:
         # Rust RefCell.  See: https://github.com/huggingface/tokenizers/issues/537
         self.tokenizer = copy.deepcopy(tokenizer)
         self.config = copy.copy(config) if config else SchedulerConfig()
+        self._cache_model_name = self.config.cache_model_name or self.config.model_name
 
         # Load additional EOS tokens from generation_config.json.
         # Some models (e.g. GLM-4.6V) define multiple EOS tokens there
@@ -795,7 +799,7 @@ class Scheduler:
             self.paged_cache_manager = PagedCacheManager(
                 block_size=self.config.paged_cache_block_size,
                 max_blocks=max_blocks,
-                model_name=self.config.model_name,
+                model_name=self._cache_model_name,
                 initial_blocks=self.config.initial_cache_blocks,
             )
             self.block_aware_cache = BlockAwarePrefixCache(

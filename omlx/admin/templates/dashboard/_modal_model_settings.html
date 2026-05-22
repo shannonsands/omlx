@@ -277,6 +277,7 @@
                                         <option value="audio_stt">Audio STT</option>
                                         <option value="audio_tts">Audio TTS</option>
                                         <option value="audio_sts">Audio STS</option>
+                                        <option value="adapter">Adapter</option>
                                     </select>
                                 </div>
                                 <div x-show="reasoningParsers.length > 0">
@@ -380,6 +381,76 @@
                         <h3 class="text-xs font-bold uppercase tracking-widest text-neutral-400 mb-5">{{ t('modal.model_settings.advanced_label') }}</h3>
                         <div class="overflow-y-auto max-h-[28rem] space-y-4 pr-1"
                              x-show="!selectedModel?.model_type || selectedModel.model_type === 'llm' || selectedModel.model_type === 'vlm'">
+                            <!-- Static LoRA/DoRA adapter -->
+                            <div x-show="isAdapterCapableModel()" class="p-4 bg-neutral-50 rounded-xl space-y-3">
+                                <div class="flex items-start justify-between gap-3">
+                                    <div class="min-w-0">
+                                        <span class="text-sm font-medium text-neutral-700">{{ t('modal.model_settings.adapter_path') }}</span>
+                                        <p class="text-xs text-neutral-500 mt-0.5">{{ t('modal.model_settings.adapter_path_hint') }}</p>
+                                    </div>
+                                    <button type="button" @click="toggleStaticAdapter()"
+                                            :class="modelSettings.enableStaticAdapter ? 'bg-black' : 'bg-neutral-200'"
+                                            class="relative flex-shrink-0 w-11 h-6 mt-0.5 rounded-full transition-colors duration-300 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-black">
+                                        <span :class="modelSettings.enableStaticAdapter ? 'translate-x-5' : 'translate-x-0'"
+                                              class="block w-5 h-5 bg-white rounded-full shadow-sm transform transition-transform duration-300 absolute top-0.5 left-0.5"></span>
+                                    </button>
+                                </div>
+                                <div x-show="modelSettings.enableStaticAdapter" x-transition class="space-y-3 pt-1">
+                                    <template x-if="adapterModels.length > 0">
+                                        <div class="space-y-2">
+                                            <label class="block text-xs font-bold uppercase tracking-wider text-neutral-500">{{ t('modal.model_settings.adapter_select') }}</label>
+                                            <select x-model="modelSettings.adapter_path"
+                                                    @change="selectStaticAdapter($event.target.value)"
+                                                    class="w-full px-4 py-2.5 border border-neutral-200 rounded-xl text-sm focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all bg-white">
+                                                <option value="">{{ t('modal.model_settings.adapter_select_placeholder') }}</option>
+                                                <template x-for="adapter in adapterModels" :key="adapter.id">
+                                                    <option :value="adapter.model_path" x-text="adapterOptionLabel(adapter)"></option>
+                                                </template>
+                                            </select>
+                                        </div>
+                                    </template>
+                                    <div class="space-y-2">
+                                        <label class="block text-xs font-bold uppercase tracking-wider text-neutral-500">{{ t('modal.model_settings.adapter_path') }}</label>
+                                        <input type="text" x-model="modelSettings.adapter_path"
+                                               @input="modelSettings.adapter_info = null"
+                                               placeholder="{{ t('modal.model_settings.adapter_path_placeholder') }}"
+                                               class="w-full px-4 py-2.5 border border-neutral-200 rounded-xl text-sm focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all">
+                                    </div>
+                                    <template x-if="modelSettings.adapter_info">
+                                        <div class="rounded-lg border px-3 py-2 text-xs space-y-1"
+                                             :class="modelSettings.adapter_info.valid === false || (modelSettings.adapter_info.resolved_base_model_id && modelSettings.adapter_info.resolved_base_model_id !== selectedModel?.id) ? 'border-amber-200 bg-amber-50 text-amber-800' : 'border-neutral-200 bg-neutral-50 text-neutral-600'">
+                                            <p x-show="modelSettings.adapter_info.valid !== false">
+                                                <span class="font-semibold" x-text="(modelSettings.adapter_info.fine_tune_type || 'adapter').toUpperCase()"></span>
+                                                <span x-show="modelSettings.adapter_info.adapter_format">
+                                                    · {{ t('modal.model_settings.adapter_format') }}
+                                                    <span class="font-mono" x-text="modelSettings.adapter_info.adapter_format"></span>
+                                                </span>
+                                                <span x-show="modelSettings.adapter_info.task_type">
+                                                    · {{ t('modal.model_settings.adapter_task_type') }}
+                                                    <span class="font-mono" x-text="modelSettings.adapter_info.task_type"></span>
+                                                </span>
+                                                <span x-show="modelSettings.adapter_info.base_model_name_or_path">
+                                                    · {{ t('modal.model_settings.adapter_declared_base') }}
+                                                    <span class="font-mono" x-text="modelSettings.adapter_info.base_model_name_or_path"></span>
+                                                </span>
+                                            </p>
+                                            <p x-show="modelSettings.adapter_info.valid === false" x-text="modelSettings.adapter_info.error"></p>
+                                            <p x-show="modelSettings.adapter_info.resolved_base_model_id">
+                                                {{ t('modal.model_settings.adapter_resolved_base') }}
+                                                <span class="font-semibold" x-text="modelSettings.adapter_info.resolved_base_model_id"></span>
+                                            </p>
+                                            <p x-show="modelSettings.adapter_info.base_model_name_or_path && !modelSettings.adapter_info.resolved_base_model_id">
+                                                {{ t('modal.model_settings.adapter_base_unresolved') }}
+                                            </p>
+                                            <p x-show="modelSettings.adapter_info.resolved_base_model_id && modelSettings.adapter_info.resolved_base_model_id !== selectedModel?.id"
+                                               class="font-semibold">
+                                                {{ t('modal.model_settings.adapter_base_mismatch') }}
+                                            </p>
+                                        </div>
+                                    </template>
+                                </div>
+                            </div>
+
                             <!-- Enable Thinking -->
                             <div class="p-4 bg-neutral-50 rounded-xl space-y-3">
                                 <div class="flex items-start justify-between gap-3">

@@ -43,6 +43,7 @@ class TestSchedulerConfig:
         assert config.paged_ssd_cache_dir is None
         assert config.paged_ssd_cache_max_size == 100 * 1024 * 1024 * 1024  # 100GB
         assert config.model_name == ""
+        assert config.cache_model_name is None
         assert config.gc_cleanup_interval == 0
         assert config.mlx_cache_cleanup_interval == 512
 
@@ -60,6 +61,7 @@ class TestSchedulerConfig:
             paged_ssd_cache_dir="/tmp/cache",
             paged_ssd_cache_max_size=50 * 1024 * 1024 * 1024,
             model_name="test-model",
+            cache_model_name="test-model::static_adapter::adapter:abcd",
             gc_cleanup_interval=5,
             mlx_cache_cleanup_interval=20,
         )
@@ -75,6 +77,7 @@ class TestSchedulerConfig:
         assert config.paged_ssd_cache_dir == "/tmp/cache"
         assert config.paged_ssd_cache_max_size == 50 * 1024 * 1024 * 1024
         assert config.model_name == "test-model"
+        assert config.cache_model_name == "test-model::static_adapter::adapter:abcd"
         assert config.gc_cleanup_interval == 5
         assert config.mlx_cache_cleanup_interval == 20
 

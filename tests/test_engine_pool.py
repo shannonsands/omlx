@@ -59,6 +59,22 @@ def small_mock_model_dir(tmp_path):
     return tmp_path
 
 
+def _write_adapter_dir(root: Path, name: str = "my-lora") -> Path:
+    """Create a small MLX-LM-style adapter directory."""
+    adapter_dir = root / name
+    adapter_dir.mkdir()
+    (adapter_dir / "adapter_config.json").write_text(
+        json.dumps({
+            "fine_tune_type": "lora",
+            "num_layers": 1,
+            "lora_parameters": {"rank": 4, "scale": 8, "dropout": 0.0},
+            "base_model_name_or_path": "org/base-model",
+        })
+    )
+    (adapter_dir / "adapters.safetensors").write_bytes(b"adapter")
+    return adapter_dir
+
+
 class TestEnginePoolInit:
     """Tests for EnginePool initialization."""
 
@@ -258,6 +274,27 @@ class TestEnginePoolStatus:
         model_a_status = next(m for m in status["models"] if m["id"] == "model-a")
         assert model_a_status["pinned"] is True
         assert model_a_status["loaded"] is False
+
+    def test_get_status_includes_adapter_info(self, small_mock_model_dir):
+        """Adapter entries expose metadata but are not configured on a base model."""
+        _write_adapter_dir(small_mock_model_dir)
+        pool = EnginePool(max_model_memory=10 * 1024**3)
+        pool.discover_models(str(small_mock_model_dir))
+
+        status = pool.get_status()
+        adapter_status = next(m for m in status["models"] if m["id"] == "my-lora")
+
+        assert adapter_status["model_type"] == "adapter"
+        assert adapter_status["engine_type"] == "adapter"
+        assert adapter_status["adapter_info"] == {
+            "configured": False,
+            "valid": True,
+            "path": str(small_mock_model_dir / "my-lora"),
+            "adapter_format": "mlx_lm",
+            "fine_tune_type": "lora",
+            "base_model_name_or_path": "org/base-model",
+            "task_type": None,
+        }
 
     def test_get_model_ids(self, small_mock_model_dir):
         """Test get_model_ids returns all model IDs."""
@@ -599,6 +636,32 @@ class TestEnginePoolAsync:
         assert pool.current_model_memory > 0
 
     @pytest.mark.asyncio
+    async def test_preload_pinned_models_skips_adapters(self, small_mock_model_dir):
+        """Pinned adapter entries are library options, not startup-load targets."""
+        _write_adapter_dir(small_mock_model_dir)
+        pool = EnginePool(max_model_memory=10 * 1024**3)
+        pool.discover_models(
+            str(small_mock_model_dir),
+            pinned_models=["model-a", "my-lora"],
+        )
+
+        get_engine = AsyncMock()
+        with patch.object(pool, "get_engine", get_engine):
+            await pool.preload_pinned_models()
+
+        get_engine.assert_awaited_once_with("model-a")
+
+    @pytest.mark.asyncio
+    async def test_get_engine_rejects_adapter_entry(self, small_mock_model_dir):
+        """Adapters can be discovered without becoming standalone engines."""
+        _write_adapter_dir(small_mock_model_dir)
+        pool = EnginePool(max_model_memory=10 * 1024**3)
+        pool.discover_models(str(small_mock_model_dir))
+
+        with pytest.raises(ModelLoadingError, match="not directly loadable"):
+            await pool.get_engine("my-lora")
+
+    @pytest.mark.asyncio
     async def test_get_engine_returns_cached(self, pool_with_mock_engines):
         """Test that get_engine returns cached engine on second call."""
         pool = pool_with_mock_engines
@@ -733,7 +796,7 @@ class TestEnginePoolEviction:
                 await pool.get_engine("model-b")
 
 
-class TestEnginePoolStatus:
+class TestEnginePoolLoadingStatus:
     """Tests for get_status is_loading field."""
 
     def test_get_status_includes_is_loading(self, small_mock_model_dir):

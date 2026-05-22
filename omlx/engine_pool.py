@@ -17,7 +17,7 @@ import asyncio
 import gc
 import logging
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
 if TYPE_CHECKING:
@@ -28,19 +28,18 @@ import mlx.core as mx
 from .engine import BaseEngine, BatchedEngine
 from .engine.embedding import EmbeddingEngine
 from .engine.reranker import RerankerEngine
-from .engine.stt import STTEngine
 from .engine.sts import STSEngine
+from .engine.stt import STTEngine
 from .engine.tts import TTSEngine
 from .engine.vlm import VLMBatchedEngine
+from .engine_core import get_mlx_executor
 from .exceptions import (
-    EnginePoolError,
     InsufficientMemoryError,
     ModelLoadingError,
     ModelNotFoundError,
     ModelTooLargeError,
 )
-from .model_discovery import DiscoveredModel, discover_models, format_size
-from .engine_core import get_mlx_executor
+from .model_discovery import discover_models, format_size
 from .scheduler import SchedulerConfig
 from .utils.proc_memory import get_phys_footprint
 
@@ -53,12 +52,16 @@ class EngineEntry:
 
     model_id: str  # Directory name (e.g., "llama-3b")
     model_path: str  # Full path to model directory
-    model_type: Literal["llm", "vlm", "embedding", "reranker", "audio_stt", "audio_tts", "audio_sts"]  # Model type
-    engine_type: Literal["batched", "simple", "embedding", "reranker", "vlm", "audio_stt", "audio_tts", "audio_sts"]  # Engine type to use
+    model_type: Literal["llm", "vlm", "embedding", "reranker", "audio_stt", "audio_tts", "audio_sts", "adapter"]  # Model type
+    engine_type: Literal["batched", "simple", "embedding", "reranker", "vlm", "audio_stt", "audio_tts", "audio_sts", "adapter"]  # Engine type to use
     estimated_size: int  # Pre-calculated from safetensors (bytes)
     config_model_type: str = ""  # Raw model_type from config.json (e.g., "deepseekocr_2")
     thinking_default: bool | None = None  # True if model thinks by default, False if not, None if unknown
     preserve_thinking_default: bool | None = None  # True when template supports preserve_thinking (Qwen 3.6+)
+    adapter_format: str | None = None
+    adapter_fine_tune_type: str | None = None
+    adapter_base_model: str | None = None
+    adapter_task_type: str | None = None
     engine: BaseEngine | EmbeddingEngine | RerankerEngine | STTEngine | STSEngine | TTSEngine | None = None  # Loaded engine instance
     last_access: float = 0.0  # Timestamp for LRU (0 if never loaded)
     is_loading: bool = False  # Prevent concurrent loads
@@ -164,6 +167,10 @@ class EnginePool:
                     config_model_type=getattr(info, "config_model_type", ""),
                     thinking_default=getattr(info, "thinking_default", None),
                     preserve_thinking_default=getattr(info, "preserve_thinking_default", None),
+                    adapter_format=getattr(info, "adapter_format", None),
+                    adapter_fine_tune_type=getattr(info, "adapter_fine_tune_type", None),
+                    adapter_base_model=getattr(info, "adapter_base_model", None),
+                    adapter_task_type=getattr(info, "adapter_task_type", None),
                     is_pinned=model_id in pinned_set,
                 )
 
@@ -200,6 +207,7 @@ class EnginePool:
         "audio_stt": "audio_stt",
         "audio_tts": "audio_tts",
         "audio_sts": "audio_sts",
+        "adapter": "adapter",
     }
 
     def apply_settings_overrides(
@@ -327,6 +335,11 @@ class EnginePool:
             entry = self._entries.get(model_id)
             if not entry:
                 raise ModelNotFoundError(model_id, list(self._entries.keys()))
+            if entry.engine_type == "adapter":
+                raise ModelLoadingError(
+                    f"Adapter '{model_id}' is not directly loadable; attach it "
+                    "to a compatible LLM/VLM base model in model settings."
+                )
 
             # Already loaded - just update access time
             if entry.engine is not None:
@@ -612,6 +625,17 @@ class EnginePool:
             if self._settings_manager is not None:
                 model_settings = self._settings_manager.get_settings(model_id)
 
+            adapter_path = (
+                getattr(model_settings, "adapter_path", None)
+                if model_settings is not None
+                else None
+            )
+            if adapter_path and effective_type not in ("batched", "vlm"):
+                raise ValueError(
+                    "Static LoRA/DoRA adapters are currently supported only "
+                    f"for LLM/VLM chat models: {model_id}"
+                )
+
             # Native MTP forces LM-only dispatch even for VLM models. Vision
             # encoder weights are ignored because the patched mtp_forward only
             # exists on the language model path. mtp_enabled was already
@@ -629,6 +653,11 @@ class EnginePool:
             if model_settings is not None:
                 dflash_enabled = getattr(model_settings, "dflash_enabled", False)
                 dflash_draft = getattr(model_settings, "dflash_draft_model", None)
+                if adapter_path and dflash_enabled:
+                    raise ValueError(
+                        "Static LoRA/DoRA adapters and DFlash cannot both be "
+                        f"enabled for {model_id} yet."
+                    )
                 if dflash_enabled and dflash_draft:
                     try:
                         from .engine.dflash import DFlashEngine
@@ -925,7 +954,9 @@ class EnginePool:
         This ensures pinned models are always available.
         """
         pinned_models = [
-            model_id for model_id, e in self._entries.items() if e.is_pinned
+            model_id
+            for model_id, e in self._entries.items()
+            if e.is_pinned and e.engine_type != "adapter"
         ]
 
         for model_id in pinned_models:
@@ -976,6 +1007,19 @@ class EnginePool:
                     "config_model_type": e.config_model_type,
                     "thinking_default": e.thinking_default,
                     "preserve_thinking_default": e.preserve_thinking_default,
+                    "adapter_info": (
+                        {
+                            "configured": False,
+                            "valid": True,
+                            "path": e.model_path,
+                            "adapter_format": e.adapter_format,
+                            "fine_tune_type": e.adapter_fine_tune_type,
+                            "base_model_name_or_path": e.adapter_base_model,
+                            "task_type": e.adapter_task_type,
+                        }
+                        if e.model_type == "adapter"
+                        else None
+                    ),
                     "last_access": e.last_access if e.last_access > 0 else None,
                 }
                 for mid, e in sorted(self._entries.items())

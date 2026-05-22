@@ -102,6 +102,7 @@ class ModelSettingsRequest(BaseModel):
 
     model_alias: str | None = None
     model_type_override: str | None = None
+    adapter_path: str | None = None
     max_context_window: int | None = None
     max_tokens: int | None = None
     temperature: float | None = None
@@ -439,6 +440,65 @@ def _mtp_compat_for_model(model_info: dict) -> tuple[bool, str]:
             "MTP weights."
         )
     return True, ""
+
+
+def _static_adapter_info_for_model(
+    settings: Any | None,
+    models_status: list[dict],
+) -> dict[str, Any] | None:
+    """Build UI metadata for a model's configured static adapter."""
+    adapter_path = getattr(settings, "adapter_path", None) if settings else None
+    if not adapter_path:
+        return None
+
+    from ..utils.model_loading import (
+        resolve_static_adapter_base_model,
+        validate_static_adapter,
+    )
+
+    try:
+        info = validate_static_adapter(adapter_path)
+    except (FileNotFoundError, TypeError, ValueError) as e:
+        return {
+            "configured": True,
+            "valid": False,
+            "path": adapter_path,
+            "error": str(e),
+        }
+
+    base_model = info.get("base_model_name_or_path")
+    return {
+        "configured": True,
+        "valid": True,
+        "path": info["path"],
+        "adapter_format": info["adapter_format"],
+        "fine_tune_type": info["fine_tune_type"],
+        "task_type": info.get("task_type"),
+        "base_model_name_or_path": base_model,
+        "resolved_base_model_id": resolve_static_adapter_base_model(
+            base_model,
+            models_status,
+        ),
+    }
+
+
+def _resolve_discovered_adapter_info(
+    adapter_info: dict[str, Any] | None,
+    models_status: list[dict],
+) -> dict[str, Any] | None:
+    """Attach local base resolution to discovered adapter metadata."""
+    if not adapter_info:
+        return None
+
+    from ..utils.model_loading import resolve_static_adapter_base_model
+
+    resolved = dict(adapter_info)
+    base_model = resolved.get("base_model_name_or_path")
+    resolved["resolved_base_model_id"] = resolve_static_adapter_base_model(
+        base_model,
+        models_status,
+    )
+    return resolved
 
 
 def _model_has_mtp_weight_tensors(model_dir) -> bool:
@@ -1605,6 +1665,13 @@ async def list_models(is_admin: bool = Depends(require_admin)):
         is_paroquant, paroquant_reason = _paroquant_compat_for_model(model_info)
         compat_ok, compat_reason = _dflash_compat_for_model(model_info)
         mtp_compat_ok, mtp_compat_reason = _mtp_compat_for_model(model_info)
+        if model_info.get("model_type") == "adapter":
+            adapter_info = _resolve_discovered_adapter_info(
+                model_info.get("adapter_info"),
+                models_status,
+            )
+        else:
+            adapter_info = _static_adapter_info_for_model(settings, models_status)
 
         model_data = {
             "id": model_id,
@@ -1628,6 +1695,7 @@ async def list_models(is_admin: bool = Depends(require_admin)):
             "mtp_compatibility_reason": mtp_compat_reason,
             "is_paroquant": is_paroquant,
             "paroquant_reason": paroquant_reason,
+            "adapter_info": adapter_info,
         }
 
         # Add settings if available
@@ -1704,6 +1772,14 @@ async def load_model(
     entry = engine_pool.get_entry(model_id)
     if entry is None:
         raise HTTPException(status_code=404, detail=f"Model not found: {model_id}")
+    if entry.engine_type == "adapter":
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Adapter '{model_id}' is not directly loadable; attach it to "
+                "a compatible LLM/VLM base model in model settings."
+            ),
+        )
     if entry.engine is not None:
         return {"status": "ok", "model_id": model_id, "message": f"Already loaded: {model_id}"}
     if entry.is_loading:
@@ -1788,7 +1864,16 @@ async def update_model_settings(
                     )
         current_settings.model_alias = alias_value
     if "model_type_override" in sent:
-        valid_types = {"llm", "vlm", "embedding", "reranker", "audio_stt", "audio_tts", "audio_sts"}
+        valid_types = {
+            "llm",
+            "vlm",
+            "embedding",
+            "reranker",
+            "audio_stt",
+            "audio_tts",
+            "audio_sts",
+            "adapter",
+        }
         # Treat empty string as None (auto-detect)
         override_value = request.model_type_override or None
         if override_value is not None and override_value not in valid_types:
@@ -1806,6 +1891,7 @@ async def update_model_settings(
             "audio_stt": "audio_stt",
             "audio_tts": "audio_tts",
             "audio_sts": "audio_sts",
+            "adapter": "adapter",
         }
         if override_value:
             entry.model_type = override_value
@@ -1819,6 +1905,48 @@ async def update_model_settings(
             detected_type = detect_model_type(Path(entry.model_path))
             entry.model_type = detected_type
             entry.engine_type = type_to_engine.get(detected_type, "batched")
+    if "adapter_path" in sent:
+        adapter_value = request.adapter_path.strip() if request.adapter_path else None
+        if adapter_value == "":
+            adapter_value = None
+        if adapter_value is not None:
+            if entry.engine_type not in ("batched", "vlm"):
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        "Static LoRA/DoRA adapters are currently supported "
+                        "for LLM/VLM chat models."
+                    ),
+                )
+            dflash_after = (
+                bool(request.dflash_enabled)
+                if "dflash_enabled" in sent
+                else current_settings.dflash_enabled
+            )
+            if dflash_after:
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        "Static adapters and DFlash cannot both be enabled yet; "
+                        "load the adapted model through the standard LLM engine."
+                    ),
+                )
+            from ..utils.model_loading import validate_static_adapter
+
+            try:
+                adapter_info = validate_static_adapter(adapter_value)
+            except (FileNotFoundError, TypeError, ValueError) as e:
+                raise HTTPException(status_code=400, detail=str(e)) from e
+            adapter_value = adapter_info["path"]
+        current_settings.adapter_path = adapter_value
+    if current_settings.adapter_path and entry.engine_type not in ("batched", "vlm"):
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Static LoRA/DoRA adapters are currently supported for LLM/VLM "
+                "chat models."
+            ),
+        )
     if "max_context_window" in sent:
         current_settings.max_context_window = request.max_context_window
     if "max_tokens" in sent:
@@ -1881,6 +2009,14 @@ async def update_model_settings(
     if "dflash_enabled" in sent:
         new_dflash_enabled = bool(request.dflash_enabled)
         if new_dflash_enabled:
+            if current_settings.adapter_path:
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        "DFlash cannot be enabled while a static LoRA/DoRA "
+                        "adapter is configured."
+                    ),
+                )
             from ..engine.dflash import is_dflash_compatible
 
             compat_ok, compat_reason = is_dflash_compatible(entry.model_path)
@@ -2125,6 +2261,7 @@ async def update_model_settings(
         entry.engine is not None
         and (
             ("model_type_override" in sent and entry.engine_type != prev_engine_type)
+            or "adapter_path" in sent
             or "index_cache_freq" in sent
             or "dflash_enabled" in sent
             or "dflash_draft_model" in sent
@@ -3543,7 +3680,11 @@ def _build_runtime_cache_observability(
             ssd_stats = {}
 
         ssd_manager = getattr(scheduler, "paged_ssd_cache_manager", None)
-        scheduler_model_name = getattr(getattr(scheduler, "config", None), "model_name", "")
+        scheduler_config = getattr(scheduler, "config", None)
+        scheduler_model_name = (
+            getattr(scheduler_config, "cache_model_name", None)
+            or getattr(scheduler_config, "model_name", "")
+        )
         if ssd_manager is not None and hasattr(ssd_manager, "get_stats_for_model"):
             try:
                 scoped_ssd_stats = ssd_manager.get_stats_for_model(
@@ -4301,22 +4442,58 @@ async def list_hf_models(is_admin: bool = Depends(require_admin)):
     model_dirs = global_settings.model.get_model_dirs(global_settings.base_path)
 
     from ..model_discovery import _resolve_hf_cache_entry
+    from ..utils.model_loading import validate_static_adapter
 
-    def _add_model(model_path: Path, model_name: str) -> None:
+    def _add_model(
+        model_path: Path,
+        model_name: str,
+        *,
+        model_type: str | None = None,
+        adapter_info: dict[str, Any] | None = None,
+    ) -> None:
         if model_name in seen_names:
             return
         seen_names.add(model_name)
         total_size = sum(
             f.stat().st_size for f in model_path.rglob("*") if f.is_file()
         )
-        models.append(
-            {
-                "name": model_name,
-                "path": str(model_path),
-                "size": total_size,
-                "size_formatted": format_size(total_size),
-            }
+        model_data = {
+            "name": model_name,
+            "path": str(model_path),
+            "size": total_size,
+            "size_formatted": format_size(total_size),
+        }
+        if model_type is not None:
+            model_data["model_type"] = model_type
+        if adapter_info is not None:
+            model_data["adapter_info"] = adapter_info
+        models.append(model_data)
+
+    def _add_adapter_model(adapter_path: Path, model_name: str) -> bool:
+        if not (adapter_path / "adapter_config.json").exists():
+            return False
+        try:
+            info = validate_static_adapter(adapter_path)
+        except (FileNotFoundError, TypeError, ValueError) as e:
+            logger.warning(
+                f"Skipping invalid adapter in model manager: {adapter_path}: {e}"
+            )
+            return False
+        _add_model(
+            adapter_path,
+            model_name,
+            model_type="adapter",
+            adapter_info={
+                "configured": False,
+                "valid": True,
+                "path": info["path"],
+                "adapter_format": info["adapter_format"],
+                "fine_tune_type": info["fine_tune_type"],
+                "base_model_name_or_path": info.get("base_model_name_or_path"),
+                "task_type": info.get("task_type"),
+            },
         )
+        return True
 
     models = []
     seen_names: set[str] = set()
@@ -4327,6 +4504,9 @@ async def list_hf_models(is_admin: bool = Depends(require_admin)):
             if not subdir.is_dir() or subdir.name.startswith("."):
                 continue
 
+            if _add_adapter_model(subdir, subdir.name):
+                continue
+
             if (subdir / "config.json").exists():
                 # Level 1: direct model folder
                 _add_model(subdir, subdir.name)
@@ -4335,6 +4515,8 @@ async def list_hf_models(is_admin: bool = Depends(require_admin)):
                 hf_resolved = _resolve_hf_cache_entry(subdir)
                 if hf_resolved is not None:
                     snapshot_path, model_name = hf_resolved
+                    if _add_adapter_model(snapshot_path, model_name):
+                        continue
                     if (snapshot_path / "config.json").exists():
                         _add_model(snapshot_path, model_name)
                     continue
@@ -4342,6 +4524,8 @@ async def list_hf_models(is_admin: bool = Depends(require_admin)):
                 # Level 2: organization folder — scan children
                 for child in sorted(subdir.iterdir()):
                     if not child.is_dir() or child.name.startswith("."):
+                        continue
+                    if _add_adapter_model(child, child.name):
                         continue
                     if (child / "config.json").exists():
                         _add_model(child, child.name)
@@ -4366,11 +4550,18 @@ async def delete_hf_model(
     # Search for model across all directories in both flat and org-folder layouts
     model_path = None
     parent_model_dir = None
+
+    def _is_deletable_model_dir(path: Path) -> bool:
+        return (
+            (path / "config.json").exists()
+            or (path / "adapter_config.json").exists()
+        )
+
     for model_dir in model_dirs:
         if not model_dir.exists():
             continue
         candidate = model_dir / model_name
-        if candidate.is_dir() and (candidate / "config.json").exists():
+        if candidate.is_dir() and _is_deletable_model_dir(candidate):
             model_path = candidate
             parent_model_dir = model_dir
             break
@@ -4379,7 +4570,7 @@ async def delete_hf_model(
             if not subdir.is_dir() or subdir.name.startswith("."):
                 continue
             candidate = subdir / model_name
-            if candidate.is_dir() and (candidate / "config.json").exists():
+            if candidate.is_dir() and _is_deletable_model_dir(candidate):
                 model_path = candidate
                 parent_model_dir = model_dir
                 break

@@ -594,7 +594,17 @@ class TestHFDownloaderRoutes:
     @pytest.mark.asyncio
     async def test_list_models(self, model_dir_with_models):
         """Test the list_hf_models endpoint logic."""
-        from omlx.admin.routes import list_hf_models, _get_global_settings
+        from omlx.admin.routes import list_hf_models
+
+        adapter = model_dir_with_models / "model-c-lora"
+        adapter.mkdir()
+        (adapter / "adapter_config.json").write_text(json.dumps({
+            "fine_tune_type": "lora",
+            "num_layers": 1,
+            "lora_parameters": {"rank": 4, "scale": 8, "dropout": 0.0},
+            "base_model_name_or_path": "org/model-c",
+        }))
+        (adapter / "adapters.safetensors").write_bytes(b"z" * 512)
 
         # Create a mock global settings
         mock_settings = MagicMock()
@@ -611,12 +621,22 @@ class TestHFDownloaderRoutes:
             result = await list_hf_models(is_admin=True)
             models = result["models"]
 
-            assert len(models) == 2
+            assert len(models) == 3
             names = [m["name"] for m in models]
             assert "model-a" in names
             assert "model-b" in names
+            assert "model-c-lora" in names
             assert "not-a-model" not in names
             assert ".hidden" not in names
+
+            adapter_model = next(m for m in models if m["name"] == "model-c-lora")
+            assert adapter_model["model_type"] == "adapter"
+            assert adapter_model["adapter_info"]["adapter_format"] == "mlx_lm"
+            assert adapter_model["adapter_info"]["fine_tune_type"] == "lora"
+            assert (
+                adapter_model["adapter_info"]["base_model_name_or_path"]
+                == "org/model-c"
+            )
 
             for m in models:
                 assert "size" in m
@@ -659,6 +679,52 @@ class TestHFDownloaderRoutes:
             assert result["success"] is True
 
             assert not (model_dir_with_models / "model-a").exists()
+            mock_pool.discover_models.assert_called_once()
+        finally:
+            routes_module._get_global_settings = orig_settings
+            routes_module._get_engine_pool = orig_pool
+            routes_module._get_settings_manager = orig_mgr
+
+    @pytest.mark.asyncio
+    async def test_delete_adapter_model(self, model_dir_with_models):
+        """Adapter directories in the model manager can be deleted."""
+        from omlx.admin.routes import delete_hf_model
+
+        import omlx.admin.routes as routes_module
+
+        adapter = model_dir_with_models / "model-c-lora"
+        adapter.mkdir()
+        (adapter / "adapter_config.json").write_text(json.dumps({
+            "fine_tune_type": "lora",
+            "num_layers": 1,
+            "lora_parameters": {"rank": 4, "scale": 8, "dropout": 0.0},
+        }))
+        (adapter / "adapters.safetensors").write_bytes(b"z" * 512)
+
+        mock_settings = MagicMock()
+        mock_settings.model.model_dir = str(model_dir_with_models)
+        mock_settings.model.get_model_dirs.return_value = [model_dir_with_models]
+
+        mock_pool = MagicMock()
+        mock_pool.get_loaded_model_ids.return_value = []
+        mock_pool._entries = {}
+        mock_pool.discover_models = MagicMock()
+
+        mock_settings_mgr = MagicMock()
+        mock_settings_mgr.get_pinned_model_ids.return_value = []
+
+        orig_settings = routes_module._get_global_settings
+        orig_pool = routes_module._get_engine_pool
+        orig_mgr = routes_module._get_settings_manager
+
+        routes_module._get_global_settings = lambda: mock_settings
+        routes_module._get_engine_pool = lambda: mock_pool
+        routes_module._get_settings_manager = lambda: mock_settings_mgr
+
+        try:
+            result = await delete_hf_model(model_name="model-c-lora", is_admin=True)
+            assert result["success"] is True
+            assert not adapter.exists()
             mock_pool.discover_models.assert_called_once()
         finally:
             routes_module._get_global_settings = orig_settings
